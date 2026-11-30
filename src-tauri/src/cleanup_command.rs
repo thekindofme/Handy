@@ -177,12 +177,16 @@ pub fn last_error() -> Option<String> {
 }
 
 fn spawn(command: &str) -> std::io::Result<Child> {
+    use std::os::unix::process::CommandExt;
     let mut cmd = Command::new("/bin/sh");
     cmd.arg("-c")
         .arg(command)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        // Its own process group, so a timeout can stop everything the shell
+        // started (see `kill_child`).
+        .process_group(0);
     if let Some(path) = login_path() {
         cmd.env("PATH", path);
     }
@@ -206,8 +210,25 @@ fn work_dir() -> Option<std::path::PathBuf> {
 }
 
 fn kill(mut warm: Warm) {
-    let _ = warm.child.kill();
-    let _ = warm.child.wait();
+    kill_child(&mut warm.child);
+}
+
+/// Stops the shell and everything it started. Killing only the shell can
+/// leave a forked child (e.g. the `sleep` in `sh -c 'sleep 5'` under dash,
+/// or every stage of `tool | sed`) running and holding stdout open, so the
+/// reader would wait for it long after the timeout.
+fn kill_child(child: &mut Child) {
+    // Only while the shell is unreaped: until then its pid, and so the
+    // group id, can't have been reused by an unrelated process.
+    if let (Ok(None), Ok(pgid)) = (child.try_wait(), libc::pid_t::try_from(child.id())) {
+        // SAFETY: plain syscall; `spawn` made the child its own process
+        // group leader, so -pgid only reaches processes it started.
+        unsafe {
+            libc::kill(-pgid, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// Called when the post-processing hotkey starts a recording: starts the
@@ -253,8 +274,7 @@ fn take_or_spawn(command: &str) -> std::io::Result<Child> {
         if alive && warm.command == command && warm.started.elapsed() < PREWARM_MAX_AGE {
             return Ok(warm.child);
         }
-        let _ = warm.child.kill();
-        let _ = warm.child.wait();
+        kill_child(&mut warm.child);
     }
     spawn(command)
 }
@@ -329,8 +349,7 @@ fn run_blocking(settings: &CommandSettings, input: &str, transcript: &str) -> Co
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
             Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_child(&mut child);
                 break None;
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(10)),
