@@ -11,13 +11,13 @@ popover drawn by AppKit from Rust. Windows and Linux are unchanged.
 `designs.html` (rendered to `designs.png`) shows three ways to fit all of
 Handy into the menu bar. All three drop the WebView.
 
-| | A · Native Menu Plus | **B · Popover Control Center** | C · Control Centre modules + panel |
-|---|---|---|---|
-| What it is | Everything in one `NSMenu` with submenus | `NSPopover` on the status item, with Home / History / Models / Settings tabs | Wi-Fi-style tiles in the menu, Settings… opens a native panel |
-| Memory / CPU | Lowest | Low: views exist only while open | Low, plus a window |
-| Covers every feature | No: no text entry, no shortcut capture, no download progress | Yes | Yes, but settings live in a separate window |
-| Several changes in a row | Menu closes after every click | Stays open until you click away or press Esc | Tracking quirks with controls inside `NSMenu` |
-| macOS fit | Good | Matches common menu bar apps (Tailscale, iStat Menus, 1Password mini) | Good for tiles, poor overall |
+|                          | A · Native Menu Plus                                         | **B · Popover Control Center**                                               | C · Control Centre modules + panel                            |
+| ------------------------ | ------------------------------------------------------------ | ---------------------------------------------------------------------------- | ------------------------------------------------------------- |
+| What it is               | Everything in one `NSMenu` with submenus                     | `NSPopover` on the status item, with Home / History / Models / Settings tabs | Wi-Fi-style tiles in the menu, Settings… opens a native panel |
+| Memory / CPU             | Lowest                                                       | Low: views exist only while open                                             | Low, plus a window                                            |
+| Covers every feature     | No: no text entry, no shortcut capture, no download progress | Yes                                                                          | Yes, but settings live in a separate window                   |
+| Several changes in a row | Menu closes after every click                                | Stays open until you click away or press Esc                                 | Tracking quirks with controls inside `NSMenu`                 |
+| macOS fit                | Good                                                         | Matches common menu bar apps (Tailscale, iStat Menus, 1Password mini)        | Good for tiles, poor overall                                  |
 
 **Picked: B.** It is the only design that fits every feature in the menu bar
 while staying fully native. It costs nothing when closed. (It first kept Handy's

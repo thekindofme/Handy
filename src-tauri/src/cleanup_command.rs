@@ -18,6 +18,8 @@
 use log::{debug, info, warn};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -161,8 +163,13 @@ pub fn warm_up() {
 // Process
 // ---------------------------------------------------------------------------
 
-struct Warm {
+struct CleanupProcess {
     child: Child,
+    _directory: tempfile::TempDir,
+}
+
+struct Warm {
+    process: CleanupProcess,
     command: String,
     started: Instant,
 }
@@ -176,38 +183,33 @@ pub fn last_error() -> Option<String> {
     LAST_ERROR.lock().ok().and_then(|e| e.clone())
 }
 
-fn spawn(command: &str) -> std::io::Result<Child> {
+fn spawn(command: &str) -> std::io::Result<CleanupProcess> {
+    let directory = tempfile::Builder::new()
+        .prefix("handybar-cleanup-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()?;
     let mut cmd = Command::new("/bin/sh");
     cmd.arg("-c")
         .arg(command)
+        .current_dir(directory.path())
+        .process_group(0)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     if let Some(path) = login_path() {
         cmd.env("PATH", path);
     }
-    // An empty private folder: an agentic CLI started here has no project
-    // files, CLAUDE.md or repo to read.
-    if let Some(dir) = work_dir() {
-        cmd.current_dir(dir);
-    }
-    cmd.spawn()
+    Ok(CleanupProcess {
+        child: cmd.spawn()?,
+        _directory: directory,
+    })
 }
 
-/// `$TMPDIR/handybar-cleanup`, created empty and private (0700).
-fn work_dir() -> Option<std::path::PathBuf> {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-    let dir = std::env::temp_dir().join("handybar-cleanup");
-    if !dir.is_dir() {
-        std::fs::DirBuilder::new().mode(0o700).create(&dir).ok()?;
-    }
-    let mode = std::fs::metadata(&dir).ok()?.permissions().mode();
-    (mode & 0o077 == 0).then_some(dir)
-}
-
-fn kill(mut warm: Warm) {
-    let _ = warm.child.kill();
-    let _ = warm.child.wait();
+fn terminate(child: &mut Child) {
+    // spawn() starts the shell as its own group leader. Its pipeline and
+    // subprocesses can otherwise keep our pipes open after the shell exits.
+    unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
+    let _ = child.wait();
 }
 
 /// Called when the post-processing hotkey starts a recording: starts the
@@ -227,17 +229,17 @@ pub fn prewarm(app: &AppHandle) {
     std::thread::spawn(move || {
         let started = Instant::now();
         match spawn(&settings.command) {
-            Ok(child) => {
+            Ok(process) => {
                 debug!("Cleanup command warmed in {:?}", started.elapsed());
                 let old = WARM.lock().ok().and_then(|mut w| {
                     w.replace(Warm {
-                        child,
+                        process,
                         command: settings.command.clone(),
                         started: Instant::now(),
                     })
                 });
-                if let Some(old) = old {
-                    kill(old);
+                if let Some(mut old) = old {
+                    terminate(&mut old.process.child);
                 }
             }
             Err(e) => warn!("Cleanup command failed to start: {e}"),
@@ -246,15 +248,16 @@ pub fn prewarm(app: &AppHandle) {
 }
 
 /// The warmed process if it's still usable for `command`, else a new one.
-fn take_or_spawn(command: &str) -> std::io::Result<Child> {
+fn take_or_spawn(command: &str) -> std::io::Result<CleanupProcess> {
     let warm = WARM.lock().ok().and_then(|mut w| w.take());
     if let Some(mut warm) = warm {
-        let alive = matches!(warm.child.try_wait(), Ok(None));
+        let alive = matches!(warm.process.child.try_wait(), Ok(None));
         if alive && warm.command == command && warm.started.elapsed() < PREWARM_MAX_AGE {
-            return Ok(warm.child);
+            return Ok(warm.process);
         }
-        let _ = warm.child.kill();
-        let _ = warm.child.wait();
+        if alive {
+            terminate(&mut warm.process.child);
+        }
     }
     spawn(command)
 }
@@ -293,10 +296,11 @@ pub async fn run_if_selected(app: &AppHandle, transcript: &str) -> Option<Comman
 
 fn run_blocking(settings: &CommandSettings, input: &str, transcript: &str) -> CommandOutcome {
     let started = Instant::now();
-    let mut child = match take_or_spawn(&settings.command) {
+    let mut process = match take_or_spawn(&settings.command) {
         Ok(c) => c,
         Err(e) => return CommandOutcome::Failed(format!("couldn't start: {e}")),
     };
+    let child = &mut process.child;
     // Write on a thread: a tool that answers before reading everything
     // mustn't deadlock us on a full pipe.
     let mut stdin = child.stdin.take();
@@ -326,27 +330,26 @@ fn run_blocking(settings: &CommandSettings, input: &str, transcript: &str) -> Co
 
     let deadline = started + Duration::from_secs(settings.timeout_secs.max(1));
     let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
+        // Reap the group leader only once all pipe users are done. Until then
+        // its PID continues to identify our group, including a background child.
+        if writer.is_finished() && reader.is_finished() && err_reader.is_finished() {
+            if let Ok(Some(status)) = child.try_wait() {
+                break status;
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-            Err(_) => break None,
         }
+        if Instant::now() >= deadline {
+            terminate(child);
+            return CommandOutcome::Failed(format!(
+                "it took longer than {} seconds",
+                settings.timeout_secs
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
     };
     let _ = writer.join();
     let out = reader.join().unwrap_or_default();
     let err = err_reader.join().unwrap_or_default();
 
-    let Some(status) = status else {
-        return CommandOutcome::Failed(format!(
-            "it took longer than {} seconds",
-            settings.timeout_secs
-        ));
-    };
     if !status.success() {
         // Some tools (claude -p) print their error on stdout.
         let said = [err.as_str(), out.as_str()]
@@ -567,10 +570,24 @@ mod tests {
     }
 
     #[test]
+    fn commands_get_separate_private_working_directories() {
+        let mut first = spawn("exit 0").unwrap();
+        let mut second = spawn("exit 0").unwrap();
+        let dir = first._directory.path();
+        assert_ne!(dir, second._directory.path());
+        assert_eq!(
+            std::fs::metadata(dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert!(first.child.wait().unwrap().success());
+        assert!(second.child.wait().unwrap().success());
+    }
+
+    #[test]
     fn slow_and_failing_commands_fall_back() {
         let slow = CommandSettings {
             enabled: true,
-            command: "sleep 5".into(),
+            command: "sleep 5 & wait".into(),
             timeout_secs: 1,
             prewarm: false,
             ..Default::default()
