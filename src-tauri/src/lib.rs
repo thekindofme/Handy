@@ -21,6 +21,13 @@ mod managers;
 mod memory;
 #[cfg(target_os = "macos")]
 mod menubar;
+// The popover model and shortcut capture are independent of AppKit.
+#[cfg(all(test, not(target_os = "macos")))]
+#[path = "menubar/capture.rs"]
+mod menubar_capture;
+#[cfg(all(test, not(target_os = "macos")))]
+#[path = "menubar/view.rs"]
+mod menubar_view;
 mod notices;
 mod overlay;
 mod paste_tx;

@@ -27,7 +27,7 @@ pub fn verify_wav_file<P: AsRef<Path>>(file_path: P, expected_samples: usize) ->
     Ok(())
 }
 
-/// Save audio samples as a WAV file
+/// Publish a complete WAV without overwriting an existing recording or symlink.
 pub fn save_wav_file<P: AsRef<Path>>(file_path: P, samples: &[f32]) -> Result<()> {
     let spec = WavSpec {
         channels: 1,
@@ -36,15 +36,39 @@ pub fn save_wav_file<P: AsRef<Path>>(file_path: P, samples: &[f32]) -> Result<()
         sample_format: hound::SampleFormat::Int,
     };
 
-    let mut writer = WavWriter::create(file_path.as_ref(), spec)?;
+    let path = file_path.as_ref();
+    let dir = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("Missing recordings directory"))?;
+    anyhow::ensure!(
+        dir.symlink_metadata()?.is_dir(),
+        "Invalid recordings directory"
+    );
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    let mut writer = WavWriter::new(std::io::BufWriter::new(temp.as_file_mut()), spec)?;
 
-    // Convert f32 samples to i16 for WAV
     for sample in samples {
         let sample_i16 = (sample * i16::MAX as f32) as i16;
         writer.write_sample(sample_i16)?;
     }
 
     writer.finalize()?;
+    temp.persist_noclobber(path)?;
     debug!("Saved WAV file: {:?}", file_path.as_ref());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saving_a_recording_never_replaces_an_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("handy-1.wav");
+        save_wav_file(&path, &[0.25, 0.5]).unwrap();
+        assert!(save_wav_file(&path, &[0.0]).is_err());
+        verify_wav_file(&path, 2).unwrap();
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 }

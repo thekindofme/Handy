@@ -97,18 +97,25 @@ fn split_language(language: Option<LanguageDecision>) -> (Option<String>, Option
     }
 }
 
+fn recording_path(dir: &std::path::Path, name: &str) -> Result<PathBuf> {
+    // Both IPC callers and the history database supply filenames.
+    if !name.ends_with(".wav") || name.contains(['/', '\\', ':', '\0']) {
+        return Err(anyhow!("Invalid recording name"));
+    }
+    let path = dir.join(name);
+    if !dir.symlink_metadata()?.is_dir() || !path.symlink_metadata()?.is_file() {
+        return Err(anyhow!("Expected a regular recording file"));
+    }
+    Ok(path)
+}
+
 impl HistoryManager {
     pub fn new(app_handle: &AppHandle) -> Result<Self> {
-        // Create recordings directory in app data dir
         let app_data_dir = crate::portable::app_data_dir(app_handle)?;
         let recordings_dir = app_data_dir.join("recordings");
         let db_path = app_data_dir.join("history.db");
 
-        // Ensure recordings directory exists
-        if !recordings_dir.exists() {
-            fs::create_dir_all(&recordings_dir)?;
-            debug!("Created recordings directory: {:?}", recordings_dir);
-        }
+        fs::create_dir_all(&recordings_dir)?;
 
         let manager = Self {
             app_handle: app_handle.clone(),
@@ -116,7 +123,6 @@ impl HistoryManager {
             db_path,
         };
 
-        // Initialize database and run migrations synchronously
         manager.init_database()?;
 
         Ok(manager)
@@ -127,24 +133,19 @@ impl HistoryManager {
 
         let mut conn = Connection::open(&self.db_path)?;
 
-        // Handle migration from tauri-plugin-sql to rusqlite_migration
-        // tauri-plugin-sql used _sqlx_migrations table, rusqlite_migration uses user_version pragma
         self.migrate_from_tauri_plugin_sql(&conn)?;
 
-        // Validate migrations in debug builds
         #[cfg(debug_assertions)]
         Migrations::new(MIGRATIONS.to_vec())
             .validate()
             .expect("Invalid migrations");
 
-        // Get current version before migration
         let version_before: i32 =
             conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
         debug!("Database version before migration: {}", version_before);
 
         Self::apply_migrations(&mut conn)?;
 
-        // Get version after migration
         let version_after: i32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
 
         if version_after > version_before {
@@ -199,7 +200,6 @@ impl HistoryManager {
     /// SQLite's user_version pragma. This function checks if the old system was in use
     /// and sets the user_version accordingly so migrations don't re-run.
     fn migrate_from_tauri_plugin_sql(&self, conn: &Connection) -> Result<()> {
-        // Check if the old _sqlx_migrations table exists
         let has_sqlx_migrations: bool = conn
             .query_row(
                 "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type='table' AND name='_sqlx_migrations'",
@@ -212,16 +212,13 @@ impl HistoryManager {
             return Ok(());
         }
 
-        // Check current user_version
         let current_version: i32 =
             conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
 
         if current_version > 0 {
-            // Already migrated to rusqlite_migration system
             return Ok(());
         }
 
-        // Get the highest version from the old migrations table
         let old_version: i32 = conn
             .query_row(
                 "SELECT COALESCE(MAX(version), 0) FROM _sqlx_migrations WHERE success = 1",
@@ -236,11 +233,7 @@ impl HistoryManager {
                 old_version
             );
 
-            // Set user_version to match the old migration state
             conn.pragma_update(None, "user_version", old_version)?;
-
-            // Optionally drop the old migrations table (keeping it doesn't hurt)
-            // conn.execute("DROP TABLE IF EXISTS _sqlx_migrations", [])?;
 
             info!(
                 "Migration tracking converted: user_version set to {}",
@@ -368,7 +361,6 @@ impl HistoryManager {
 
         debug!("Saved history entry with id {}", entry.id);
 
-        // Emit typed event for real-time frontend updates
         if let Err(e) = (HistoryUpdatePayload::Added {
             entry: entry.clone(),
         })
@@ -436,19 +428,12 @@ impl HistoryManager {
         let retention_period = crate::settings::get_recording_retention_period(&self.app_handle);
 
         match retention_period {
-            crate::settings::RecordingRetentionPeriod::Never => {
-                // Don't delete anything
-                Ok(())
-            }
+            crate::settings::RecordingRetentionPeriod::Never => Ok(()),
             crate::settings::RecordingRetentionPeriod::PreserveLimit => {
-                // Use the old count-based logic with history_limit
                 let limit = crate::settings::get_history_limit(&self.app_handle);
                 self.cleanup_by_count(limit)
             }
-            _ => {
-                // Use time-based logic
-                self.cleanup_by_time(retention_period)
-            }
+            _ => self.cleanup_by_time(retention_period),
         }
     }
 
@@ -461,15 +446,12 @@ impl HistoryManager {
         let mut deleted_count = 0;
 
         for (id, file_name) in entries {
-            // Delete database entry
             conn.execute(
                 "DELETE FROM transcription_history WHERE id = ?1",
                 params![id],
             )?;
 
-            // Delete WAV file
-            let file_path = self.recordings_dir.join(file_name);
-            if file_path.exists() {
+            if let Ok(file_path) = self.get_audio_file_path(file_name) {
                 if let Err(e) = fs::remove_file(&file_path) {
                     error!("Failed to delete WAV file {}: {}", file_name, e);
                 } else {
@@ -518,7 +500,6 @@ impl HistoryManager {
     ) -> Result<()> {
         let conn = self.get_connection()?;
 
-        // Calculate cutoff timestamp (current time minus retention period)
         let now = Utc::now().timestamp();
         let cutoff_timestamp = match retention_period {
             crate::settings::RecordingRetentionPeriod::Days3 => now - (3 * 24 * 60 * 60), // 3 days in seconds
@@ -560,48 +541,32 @@ impl HistoryManager {
         limit: Option<usize>,
     ) -> Result<PaginatedHistory> {
         let conn = self.get_connection()?;
-        let limit = limit.map(|l| l.min(100));
+        Self::history_page(&conn, cursor, limit)
+    }
 
-        let mut entries: Vec<HistoryEntry> = match (cursor, limit) {
-            (Some(cursor_id), Some(lim)) => {
-                let fetch_count = (lim + 1) as i64;
-                let mut stmt = conn.prepare(&format!(
-                    "SELECT {ENTRY_COLUMNS}
-                     FROM transcription_history
-                     WHERE id < ?1
-                     ORDER BY id DESC
-                     LIMIT ?2"
-                ))?;
-                let result = stmt
-                    .query_map(params![cursor_id, fetch_count], Self::map_history_entry)?
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
-                result
-            }
-            (None, Some(lim)) => {
-                let fetch_count = (lim + 1) as i64;
-                let mut stmt = conn.prepare(&format!(
-                    "SELECT {ENTRY_COLUMNS}
-                     FROM transcription_history
-                     ORDER BY id DESC
-                     LIMIT ?1"
-                ))?;
-                let result = stmt
-                    .query_map(params![fetch_count], Self::map_history_entry)?
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
-                result
-            }
-            (_, None) => {
-                let mut stmt = conn.prepare(&format!(
-                    "SELECT {ENTRY_COLUMNS}
-                     FROM transcription_history
-                     ORDER BY id DESC"
-                ))?;
-                let result = stmt
-                    .query_map([], Self::map_history_entry)?
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
-                result
-            }
+    fn history_page(
+        conn: &Connection,
+        cursor: Option<i64>,
+        limit: Option<usize>,
+    ) -> Result<PaginatedHistory> {
+        let limit = limit.map(|l| l.min(100));
+        // An unpaginated request returns the full history, regardless of cursor.
+        let cursor = limit.and(cursor);
+        let filter = if cursor.is_some() {
+            "WHERE id < ?2"
+        } else {
+            ""
         };
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {ENTRY_COLUMNS} FROM transcription_history {filter} ORDER BY id DESC LIMIT ?1"
+        ))?;
+        let fetch_count = limit.map_or(-1, |n| (n + 1) as i64);
+        let mut entries = if let Some(id) = cursor {
+            stmt.query_map([fetch_count, id], Self::map_history_entry)?
+        } else {
+            stmt.query_map([fetch_count], Self::map_history_entry)?
+        }
+        .collect::<rusqlite::Result<Vec<_>>>()?;
 
         let has_more = limit.is_some_and(|lim| entries.len() > lim);
         if has_more {
@@ -609,19 +574,6 @@ impl HistoryManager {
         }
 
         Ok(PaginatedHistory { entries, has_more })
-    }
-
-    #[cfg(test)]
-    fn get_latest_entry_with_conn(conn: &Connection) -> Result<Option<HistoryEntry>> {
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {ENTRY_COLUMNS}
-             FROM transcription_history
-             ORDER BY timestamp DESC
-             LIMIT 1"
-        ))?;
-
-        let entry = stmt.query_row([], Self::map_history_entry).optional()?;
-        Ok(entry)
     }
 
     /// Get the latest dictation with non-empty transcription text. Files are
@@ -647,23 +599,14 @@ impl HistoryManager {
     pub async fn toggle_saved_status(&self, id: i64) -> Result<()> {
         let conn = self.get_connection()?;
 
-        // Get current saved status
-        let current_saved: bool = conn.query_row(
-            "SELECT saved FROM transcription_history WHERE id = ?1",
-            params![id],
-            |row| row.get("saved"),
-        )?;
-
-        let new_saved = !current_saved;
-
-        conn.execute(
-            "UPDATE transcription_history SET saved = ?1 WHERE id = ?2",
-            params![new_saved, id],
+        let new_saved: bool = conn.query_row(
+            "UPDATE transcription_history SET saved = NOT saved WHERE id = ?1 RETURNING saved",
+            [id],
+            |row| row.get(0),
         )?;
 
         debug!("Toggled saved status for entry {}: {}", id, new_saved);
 
-        // Emit history updated event
         if let Err(e) = (HistoryUpdatePayload::Toggled { id }).emit(&self.app_handle) {
             error!("Failed to emit history-updated event: {}", e);
         }
@@ -671,8 +614,8 @@ impl HistoryManager {
         Ok(())
     }
 
-    pub fn get_audio_file_path(&self, file_name: &str) -> PathBuf {
-        self.recordings_dir.join(file_name)
+    pub fn get_audio_file_path(&self, file_name: &str) -> Result<PathBuf> {
+        recording_path(&self.recordings_dir, file_name)
     }
 
     pub async fn get_entry_by_id(&self, id: i64) -> Result<Option<HistoryEntry>> {
@@ -691,11 +634,8 @@ impl HistoryManager {
     pub async fn delete_entry(&self, id: i64) -> Result<()> {
         let conn = self.get_connection()?;
 
-        // Get the entry to find the file name
         if let Some(entry) = self.get_entry_by_id(id).await? {
-            // Delete the audio file first
-            let file_path = self.get_audio_file_path(&entry.file_name);
-            if file_path.exists() {
+            if let Ok(file_path) = self.get_audio_file_path(&entry.file_name) {
                 if let Err(e) = fs::remove_file(&file_path) {
                     error!("Failed to delete audio file {}: {}", entry.file_name, e);
                     // Continue with database deletion even if file deletion fails
@@ -703,7 +643,6 @@ impl HistoryManager {
             }
         }
 
-        // Delete from database
         conn.execute(
             "DELETE FROM transcription_history WHERE id = ?1",
             params![id],
@@ -711,7 +650,6 @@ impl HistoryManager {
 
         debug!("Deleted history entry with id: {}", id);
 
-        // Emit history updated event
         if let Err(e) = (HistoryUpdatePayload::Deleted { id }).emit(&self.app_handle) {
             error!("Failed to emit history-updated event: {}", e);
         }
@@ -721,7 +659,6 @@ impl HistoryManager {
 
     fn format_timestamp_title(&self, timestamp: i64) -> String {
         if let Some(utc_datetime) = DateTime::from_timestamp(timestamp, 0) {
-            // Convert UTC to local timezone
             let local_datetime = utc_datetime.with_timezone(&Local);
             local_datetime.format("%B %e, %Y - %l:%M%p").to_string()
         } else {
@@ -816,7 +753,7 @@ mod tests {
 
         HistoryManager::apply_migrations(&mut conn).expect("open newer database");
         insert_entry(&conn, 100, "still works", None);
-        let entry = HistoryManager::get_latest_entry_with_conn(&conn)
+        let entry = HistoryManager::get_latest_completed_entry_with_conn(&conn)
             .expect("fetch latest entry")
             .expect("entry exists");
         assert_eq!(entry.transcription_text, "still works");
@@ -832,7 +769,7 @@ mod tests {
                 [source],
             )
             .expect("insert entry");
-            HistoryManager::get_latest_entry_with_conn(&conn)
+            HistoryManager::get_latest_completed_entry_with_conn(&conn)
                 .unwrap()
                 .unwrap()
         };
@@ -843,19 +780,39 @@ mod tests {
     }
 
     #[test]
-    fn get_latest_entry_returns_none_when_empty() {
+    fn history_pages_exclude_the_cursor_and_report_more_only_when_needed() {
         let conn = setup_conn();
-        let entry = HistoryManager::get_latest_entry_with_conn(&conn).expect("fetch latest entry");
+        for ts in 1..=101 {
+            insert_entry(&conn, ts, "text", None);
+        }
+        let first = HistoryManager::history_page(&conn, None, Some(500)).unwrap();
+        assert_eq!(first.entries.len(), 100);
+        assert!(first.has_more);
+        let cursor = first.entries.last().unwrap().id;
+        let last = HistoryManager::history_page(&conn, Some(cursor), Some(1)).unwrap();
+        assert_eq!(last.entries.len(), 1);
+        assert_eq!(last.entries[0].timestamp, 1);
+        assert!(!last.has_more);
+        let all = HistoryManager::history_page(&conn, Some(cursor), None).unwrap();
+        assert_eq!(all.entries.len(), 101);
+        assert!(!all.has_more);
+    }
+
+    #[test]
+    fn get_latest_completed_entry_returns_none_when_empty() {
+        let conn = setup_conn();
+        let entry = HistoryManager::get_latest_completed_entry_with_conn(&conn)
+            .expect("fetch latest entry");
         assert!(entry.is_none());
     }
 
     #[test]
-    fn get_latest_entry_returns_newest_entry() {
+    fn get_latest_completed_entry_returns_newest_entry() {
         let conn = setup_conn();
         insert_entry(&conn, 100, "first", None);
         insert_entry(&conn, 200, "second", Some("processed"));
 
-        let entry = HistoryManager::get_latest_entry_with_conn(&conn)
+        let entry = HistoryManager::get_latest_completed_entry_with_conn(&conn)
             .expect("fetch latest entry")
             .expect("entry exists");
 
@@ -894,5 +851,31 @@ mod tests {
             .expect("completed entry exists");
 
         assert_eq!(entry.transcription_text, "dictated");
+    }
+
+    #[test]
+    fn recordings_must_be_regular_wavs_in_the_recordings_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("recordings");
+        fs::create_dir(&dir).unwrap();
+        let outside = root.path().join("outside.wav");
+        fs::write(&outside, []).unwrap();
+        fs::write(dir.join("a.wav"), []).unwrap();
+        fs::write(dir.join("settings.json"), []).unwrap();
+        assert_eq!(recording_path(&dir, "a.wav").unwrap(), dir.join("a.wav"));
+        for name in [
+            "../outside.wav",
+            r"..\outside.wav",
+            outside.to_str().unwrap(),
+            "settings.json",
+            "a.wav:stream.wav",
+        ] {
+            assert!(recording_path(&dir, name).is_err());
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outside, dir.join("link.wav")).unwrap();
+            assert!(recording_path(&dir, "link.wav").is_err());
+        }
     }
 }

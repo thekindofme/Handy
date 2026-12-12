@@ -1,18 +1,15 @@
 import { test, expect } from "@playwright/test";
 
-test.describe("Handy App", () => {
-  test("dev server responds", async ({ page }) => {
-    // Just verify the dev server is running and responds
-    const response = await page.goto("/");
-    expect(response?.status()).toBe(200);
+for (const [route, entry] of [
+  ["/", "/src/main.tsx"],
+  ["/src/overlay/index.html", "/src/overlay/main.tsx"],
+]) {
+  test(`${route} loads its own WebView entry point`, async ({ page }) => {
+    const module = page.waitForResponse((response) => {
+      return new URL(response.url()).pathname === entry;
+    });
+    await page.goto(route);
+    expect((await module).ok()).toBe(true);
+    await expect(page.locator("#root")).toHaveCount(1);
   });
-
-  test("page has html structure", async ({ page }) => {
-    await page.goto("/");
-
-    // Verify basic HTML structure exists
-    const html = await page.content();
-    expect(html).toContain("<html");
-    expect(html).toContain("<body");
-  });
-});
+}

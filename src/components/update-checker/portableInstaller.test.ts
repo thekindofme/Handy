@@ -1,5 +1,3 @@
-// Standalone assert check (no JS unit-test runner in this repo). Run with:
-//   bun src/components/update-checker/portableInstaller.test.ts
 import assert from "node:assert";
 import {
   resolvePortableInstallerUrl,
@@ -11,7 +9,6 @@ const X64_SETUP =
 const ARM64_SETUP =
   "https://github.com/cjpais/Handy/releases/download/v0.9.5/Handy_0.9.5_arm64-setup.exe";
 
-// Trimmed copy of the real latest.json served from the updater endpoint.
 const manifest = {
   version: "0.9.5",
   platforms: {
@@ -26,40 +23,53 @@ const manifest = {
   },
 };
 
-// x64 Windows -> the x64 NSIS asset, pinned to the release tag
 assert.equal(
   resolvePortableInstallerUrl(manifest, "windows", "x86_64"),
   X64_SETUP,
 );
 
-// arm64 Windows -> the arm64 NSIS asset
 assert.equal(
   resolvePortableInstallerUrl(manifest, "windows", "aarch64"),
   ARM64_SETUP,
 );
 
-// no manifest (check() failed or returned no update) -> releases page fallback
 assert.equal(
   resolvePortableInstallerUrl(undefined, "windows", "x86_64"),
   PORTABLE_RELEASES_URL,
 );
 
-// no NSIS bundle for this arch -> releases page fallback
 assert.equal(
   resolvePortableInstallerUrl(manifest, "windows", "x86"),
   PORTABLE_RELEASES_URL,
 );
 
-// non-Windows portable install -> releases page, never a Windows .exe
 assert.equal(
   resolvePortableInstallerUrl(manifest, "macos", "aarch64"),
   PORTABLE_RELEASES_URL,
 );
 
-// malformed manifest -> releases page fallback
 assert.equal(
   resolvePortableInstallerUrl({ platforms: "nope" }, "windows", "x86_64"),
   PORTABLE_RELEASES_URL,
 );
+
+for (const url of [
+  "file:///tmp/installer.exe",
+  "https://github.com.example.org/cjpais/Handy/releases/download/v1/a-setup.exe",
+  X64_SETUP.replace("cjpais", "other"),
+  X64_SETUP.replace("v0.9.5", ".."),
+  X64_SETUP.replace("https:", "http:"),
+  X64_SETUP + "?redirect=other",
+  "invalid",
+]) {
+  assert.equal(
+    resolvePortableInstallerUrl(
+      { platforms: { "windows-x86_64-nsis": { url } } },
+      "windows",
+      "x86_64",
+    ),
+    PORTABLE_RELEASES_URL,
+  );
+}
 
 console.log("portableInstaller: all assertions passed");

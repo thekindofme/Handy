@@ -183,7 +183,6 @@ impl AnthropicMessagesResponse {
 fn build_headers(provider: &PostProcessProvider, api_key: &str) -> Result<HeaderMap, String> {
     let mut headers = HeaderMap::new();
 
-    // Common headers
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     headers.insert(
         REFERER,
@@ -195,22 +194,22 @@ fn build_headers(provider: &PostProcessProvider, api_key: &str) -> Result<Header
     );
     headers.insert("X-Title", HeaderValue::from_static("Handy"));
 
-    // Provider-specific auth headers
     if !api_key.is_empty() {
-        if provider.api_format == PostProcessApiFormat::Anthropic {
-            headers.insert(
-                "x-api-key",
-                HeaderValue::from_str(api_key)
-                    .map_err(|e| format!("Invalid API key header value: {}", e))?,
-            );
+        let (name, value) = if provider.api_format == PostProcessApiFormat::Anthropic {
             headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
+            (
+                reqwest::header::HeaderName::from_static("x-api-key"),
+                HeaderValue::from_str(api_key),
+            )
         } else {
-            headers.insert(
+            (
                 AUTHORIZATION,
-                HeaderValue::from_str(&format!("Bearer {}", api_key))
-                    .map_err(|e| format!("Invalid authorization header value: {}", e))?,
-            );
-        }
+                HeaderValue::from_str(&format!("Bearer {api_key}")),
+            )
+        };
+        let mut value = value.map_err(|e| format!("Invalid API key header value: {e}"))?;
+        value.set_sensitive(true);
+        headers.insert(name, value);
     }
 
     Ok(headers)
@@ -267,6 +266,21 @@ fn shared_client(base_url: &str) -> Result<&'static reqwest::Client, String> {
         return Ok(client);
     }
     let mut builder = reqwest::Client::builder()
+        // A 307/308 can forward both the transcript and custom API key headers.
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 10 {
+                return attempt.error("too many redirects");
+            }
+            if attempt
+                .previous()
+                .first()
+                .is_some_and(|url| url.origin() == attempt.url().origin())
+            {
+                attempt.follow()
+            } else {
+                attempt.error("cross-origin provider redirect")
+            }
+        }))
         .pool_idle_timeout(Duration::from_secs(30))
         .tcp_keepalive(Duration::from_secs(15))
         .connect_timeout(Duration::from_secs(10));
@@ -950,6 +964,21 @@ mod tests {
         assert!(!is_known_rejected(&endpoint_key(&deepseek, "other-model")));
     }
 
+    #[tokio::test]
+    async fn provider_redirects_cannot_forward_credentials_or_transcripts_to_another_origin() {
+        let other = serve_one_response("200 OK", "unexpected").await;
+        let url =
+            serve_one_response(&format!("307 Temporary Redirect\r\nLocation: {other}"), "").await;
+        let client = create_client(&anthropic_format_provider(&url), "private-key").unwrap();
+        let err = client
+            .post(&url)
+            .body("private text")
+            .send()
+            .await
+            .unwrap_err();
+        assert!(err.is_redirect());
+    }
+
     #[test]
     fn anthropic_format_uses_api_key_headers() {
         let headers = build_headers(
@@ -958,12 +987,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(headers["x-api-key"], "key");
+        assert!(headers["x-api-key"].is_sensitive());
         assert_eq!(headers["anthropic-version"], "2023-06-01");
         assert!(headers.get(AUTHORIZATION).is_none());
 
         let headers =
             build_headers(&provider("custom", "http://localhost:11434/v1"), "key").unwrap();
         assert_eq!(headers[AUTHORIZATION], "Bearer key");
+        assert!(headers[AUTHORIZATION].is_sensitive());
         assert!(headers.get("x-api-key").is_none());
     }
 

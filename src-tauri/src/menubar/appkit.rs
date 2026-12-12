@@ -1200,7 +1200,7 @@ fn prepare(app: &AppHandle, mtm: MainThreadMarker, tab: Tab, show: bool) {
             // the views (and whatever the user is pointing at).
             if let Some(tree) = ui.trees.get_mut(&tab) {
                 for (id, fraction) in super::view::progress_of(&screen) {
-                    if let Some((bar, pct)) = tree.progress.get(&id) {
+                    if let Some((bar, pct)) = tree.progress.get(id) {
                         bar.setDoubleValue(fraction);
                         pct.setStringValue(&ns(&percent(fraction)));
                     }

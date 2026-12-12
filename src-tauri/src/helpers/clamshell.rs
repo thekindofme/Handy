@@ -21,7 +21,6 @@ pub fn is_clamshell() -> Result<bool, String> {
 
     let stdout = String::from_utf8_lossy(&output.stdout);
 
-    // Look for "AppleClamshellState" = Yes in the output
     Ok(stdout.contains("\"AppleClamshellState\" = Yes"))
 }
 
@@ -41,7 +40,6 @@ pub fn is_laptop() -> Result<bool, String> {
 
     let stdout = String::from_utf8_lossy(&output.stdout);
 
-    // Check if InternalBattery is present (laptops have batteries, desktops typically don't)
     Ok(stdout.contains("InternalBattery"))
 }
 
@@ -61,26 +59,17 @@ pub fn is_laptop() -> Result<bool, String> {
     Ok(false)
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
 
     #[test]
-    #[cfg(target_os = "macos")]
     fn test_clamshell_check() {
-        // This will run on macOS and should not panic
-        let result = is_clamshell();
-        assert!(result.is_ok());
-        let _ = result.unwrap();
+        is_clamshell().expect("read lid state from ioreg");
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
     fn test_is_laptop() {
-        let result = is_laptop();
-        assert!(result.is_ok());
-        if let Ok(is_laptop) = result {
-            println!("Is laptop: {}", is_laptop);
-        }
+        is_laptop().expect("read battery status from pmset");
     }
 }

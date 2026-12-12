@@ -1,0 +1,6 @@
+{
+  "identifier": "linux-playback",
+  "platforms": ["linux"],
+  "windows": ["main"],
+  "permissions": ["fs:allow-read-file"]
+}

@@ -426,45 +426,57 @@ pub struct Snapshot {
     pub confirm_delete: Option<String>,
 }
 
-// ---------------------------------------------------------------------------
-// Formatting helpers
-// ---------------------------------------------------------------------------
+/// The download fractions on a screen, by row id.
+pub fn progress_of(screen: &Screen) -> impl Iterator<Item = (&str, f64)> {
+    screen
+        .blocks
+        .iter()
+        .flat_map(|block| match block {
+            Block::Group { rows, .. } => rows.as_slice(),
+            _ => &[],
+        })
+        .filter_map(|row| match &row.control {
+            Control::Progress { fraction, .. } => Some((row.id.as_str(), *fraction)),
+            _ => None,
+        })
+}
+
+/// Compare in place on each download tick, ignoring only progress fractions.
+pub fn same_but_progress(a: &Screen, b: &Screen) -> bool {
+    fn same_row((x, y): (&Row, &Row)) -> bool {
+        match (&x.control, &y.control) {
+            (Control::Progress { cancel, .. }, Control::Progress { cancel: other, .. }) => {
+                cancel == other
+                    && x.id == y.id
+                    && x.title == y.title
+                    && x.detail == y.detail
+                    && x.wrap == y.wrap
+            }
+            _ => x == y,
+        }
+    }
+
+    fn same_block((x, y): (&Block, &Block)) -> bool {
+        match (x, y) {
+            (
+                Block::Group { title, rows },
+                Block::Group {
+                    title: other,
+                    rows: rest,
+                },
+            ) => title == other && rows.len() == rest.len() && rows.iter().zip(rest).all(same_row),
+            _ => x == y,
+        }
+    }
+
+    a.tab == b.tab
+        && a.header == b.header
+        && a.footer == b.footer
+        && a.blocks.len() == b.blocks.len()
+        && a.blocks.iter().zip(&b.blocks).all(same_block)
+}
 
 /// `option+space` → `⌥ Space`, `ctrl+shift+d` → `⌃ ⇧ D`.
-/// The download fractions on a screen, by row id.
-pub fn progress_of(screen: &Screen) -> Vec<(String, f64)> {
-    let mut out = Vec::new();
-    for block in &screen.blocks {
-        if let Block::Group { rows, .. } = block {
-            for row in rows {
-                if let Control::Progress { fraction, .. } = &row.control {
-                    out.push((row.id.clone(), *fraction));
-                }
-            }
-        }
-    }
-    out
-}
-
-/// True when two screens differ only in download fractions, so the views
-/// can be updated in place instead of rebuilt.
-pub fn same_but_progress(a: &Screen, b: &Screen) -> bool {
-    fn zeroed(s: &Screen) -> Screen {
-        let mut s = s.clone();
-        for block in &mut s.blocks {
-            if let Block::Group { rows, .. } = block {
-                for row in rows {
-                    if let Control::Progress { fraction, .. } = &mut row.control {
-                        *fraction = 0.0;
-                    }
-                }
-            }
-        }
-        s
-    }
-    zeroed(a) == zeroed(b)
-}
-
 pub fn pretty_shortcut(binding: &str) -> String {
     if binding.trim().is_empty() {
         return "Not set".to_string();
@@ -1064,7 +1076,7 @@ fn models(s: &Snapshot) -> Vec<Block> {
     match s.model_sort.as_str() {
         "accuracy" => available.sort_by(|a, b| by_score(a.accuracy_score, b.accuracy_score)),
         "speed" => available.sort_by(|a, b| by_score(a.speed_score, b.speed_score)),
-        "size" => available.sort_by(|a, b| a.size_mb.cmp(&b.size_mb)),
+        "size" => available.sort_by_key(|m| m.size_mb),
         "name" => available.sort_by(|a, b| a.name.cmp(&b.name)),
         _ => available.sort_by(|a, b| {
             b.is_recommended
@@ -1968,6 +1980,9 @@ mod tests {
     fn ready() -> Snapshot {
         let mut settings = get_default_settings();
         settings.selected_model = "a".into();
+        let binding = settings.bindings.get_mut("transcribe").unwrap();
+        binding.default_binding = "option+space".into();
+        binding.current_binding = binding.default_binding.clone();
         Snapshot {
             phase: Phase::Idle,
             settings,
@@ -2655,9 +2670,22 @@ mod tests {
         let mut b = a.clone();
         b.progress.insert("b".into(), 0.7);
         let (sa, sb) = (build(&a, Tab::Models), build(&b, Tab::Models));
-        assert!(!progress_of(&sa).is_empty());
+        let progress: HashMap<_, _> = progress_of(&sb).collect();
+        assert_eq!(progress["models.a"], 0.2);
+        assert_eq!(progress["models.b"], 0.7);
         assert_ne!(sa, sb);
         assert!(same_but_progress(&sa, &sb));
+        let mut changed = sb.clone();
+        for block in &mut changed.blocks {
+            if let Block::Group { rows, .. } = block {
+                for row in rows {
+                    if matches!(row.control, Control::Progress { .. }) {
+                        row.title.push('!');
+                    }
+                }
+            }
+        }
+        assert!(!same_but_progress(&sa, &changed));
         assert!(!same_but_progress(&sa, &build(&a, Tab::Settings)));
     }
 

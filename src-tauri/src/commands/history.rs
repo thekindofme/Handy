@@ -36,11 +36,19 @@ pub async fn toggle_history_entry_saved(
 #[tauri::command]
 #[specta::specta]
 pub async fn get_audio_file_path(
-    _app: AppHandle,
+    app: AppHandle,
     history_manager: State<'_, Arc<HistoryManager>>,
     file_name: String,
 ) -> Result<String, String> {
-    let path = history_manager.get_audio_file_path(&file_name);
+    let path = history_manager
+        .get_audio_file_path(&file_name)
+        .map_err(|e| e.to_string())?;
+    // Portable installs can store recordings outside the standard app data path.
+    #[cfg(target_os = "linux")]
+    let scope = tauri_plugin_fs::FsExt::fs_scope(&app);
+    #[cfg(not(target_os = "linux"))]
+    let scope = tauri::Manager::asset_protocol_scope(&app);
+    scope.allow_file(&path).map_err(|e| e.to_string())?;
     path.to_str()
         .ok_or_else(|| "Invalid file path".to_string())
         .map(|s| s.to_string())

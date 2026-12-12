@@ -9,7 +9,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import subsetFont from "subset-font";
 import { LANGUAGE_METADATA } from "../src/i18n/languages";
-import { CHINESE_SCRIPTS } from "../src/components/onboarding/data/languages";
+import { CHINESE_SCRIPTS } from "../src/lib/utils/languageSuggestions";
 import { SAMPLES } from "../src/components/onboarding/data/samples";
 
 const SOURCE_URL =
@@ -54,6 +54,8 @@ const intlNames = (): string[] => {
 const characters = (): string => {
   const text = [
     ...intlNames(),
+    // Older ICU releases use 华 in Chinese language names.
+    "华",
     ...Object.values(LANGUAGE_METADATA).map((l) => l.nativeName),
     ...CHINESE_SCRIPTS.map((s) => s.native),
     ...Object.values(SAMPLES),

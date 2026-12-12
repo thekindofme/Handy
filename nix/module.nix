@@ -1,7 +1,7 @@
 # NixOS module for Handy speech-to-text
 #
 # Handles system-level configuration that the package wrapper cannot:
-#   - udev rule for /dev/uinput (rdev grab() needs it for virtual input)
+#   - udev rule for /dev/uinput (handy-keys replays unblocked events)
 #
 # Note: users must add themselves to the "input" group for evdev hotkey access.
 #
@@ -38,8 +38,7 @@ in
   config = lib.mkIf cfg.enable {
     environment.systemPackages = [ cfg.package ];
 
-    # rdev grab() creates virtual input devices via /dev/uinput.
-    # Default permissions are crw------- root root — open it to the input group.
+    # Blocking shortcuts require handy-keys to replay other events through uinput.
     services.udev.extraRules = ''
       KERNEL=="uinput", GROUP="input", MODE="0660"
     '';
